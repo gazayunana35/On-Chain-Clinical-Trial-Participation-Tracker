@@ -1,0 +1,297 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-unauthorized (err u102))
+(define-constant err-already-exists (err u103))
+(define-constant err-invalid-status (err u104))
+(define-constant err-trial-not-active (err u105))
+(define-constant err-already-enrolled (err u106))
+(define-constant err-insufficient-funds (err u107))
+
+(define-data-var trial-counter uint u0)
+(define-data-var participant-counter uint u0)
+
+(define-map trials
+  { trial-id: uint }
+  {
+    name: (string-ascii 100),
+    description: (string-ascii 500),
+    researcher: principal,
+    reward-per-participant: uint,
+    max-participants: uint,
+    current-participants: uint,
+    status: (string-ascii 20),
+    start-block: uint,
+    end-block: uint,
+    total-budget: uint,
+    remaining-budget: uint
+  }
+)
+
+(define-map participants
+  { participant-id: uint }
+  {
+    participant: principal,
+    trial-id: uint,
+    enrollment-block: uint,
+    completion-status: (string-ascii 20),
+    reward-claimed: bool,
+    data-submitted: bool
+  }
+)
+
+(define-map trial-participants
+  { trial-id: uint, participant: principal }
+  { participant-id: uint, enrolled: bool }
+)
+
+(define-map participant-data
+  { participant-id: uint }
+  {
+    data-hash: (buff 32),
+    submission-block: uint,
+    verified: bool
+  }
+)
+
+(define-map trial-results
+  { trial-id: uint }
+  {
+    results-hash: (buff 32),
+    publication-block: uint,
+    verified: bool,
+    published-by: principal
+  }
+)
+
+(define-public (create-trial 
+  (name (string-ascii 100))
+  (description (string-ascii 500))
+  (reward-per-participant uint)
+  (max-participants uint)
+  (duration-blocks uint))
+  (let
+    (
+      (trial-id (+ (var-get trial-counter) u1))
+      (total-budget (* reward-per-participant max-participants))
+    )
+    (asserts! (>= (stx-get-balance tx-sender) total-budget) err-insufficient-funds)
+    (try! (stx-transfer? total-budget tx-sender (as-contract tx-sender)))
+    (map-set trials
+      { trial-id: trial-id }
+      {
+        name: name,
+        description: description,
+        researcher: tx-sender,
+        reward-per-participant: reward-per-participant,
+        max-participants: max-participants,
+        current-participants: u0,
+        status: "active",
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height duration-blocks),
+        total-budget: total-budget,
+        remaining-budget: total-budget
+      }
+    )
+    (var-set trial-counter trial-id)
+    (ok trial-id)
+  )
+)
+
+(define-public (enroll-participant (trial-id uint))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+      (participant-id (+ (var-get participant-counter) u1))
+    )
+    (asserts! (is-eq (get status trial) "active") err-trial-not-active)
+    (asserts! (< (get current-participants trial) (get max-participants trial)) err-invalid-status)
+    (asserts! (< stacks-block-height (get end-block trial)) err-trial-not-active)
+    (asserts! (is-none (map-get? trial-participants { trial-id: trial-id, participant: tx-sender })) err-already-enrolled)
+    
+    (map-set participants
+      { participant-id: participant-id }
+      {
+        participant: tx-sender,
+        trial-id: trial-id,
+        enrollment-block: stacks-block-height,
+        completion-status: "enrolled",
+        reward-claimed: false,
+        data-submitted: false
+      }
+    )
+    
+    (map-set trial-participants
+      { trial-id: trial-id, participant: tx-sender }
+      { participant-id: participant-id, enrolled: true }
+    )
+    
+    (map-set trials
+      { trial-id: trial-id }
+      (merge trial { current-participants: (+ (get current-participants trial) u1) })
+    )
+    
+    (var-set participant-counter participant-id)
+    (ok participant-id)
+  )
+)
+
+(define-public (submit-data (participant-id uint) (data-hash (buff 32)))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get completion-status participant-info) "enrolled") err-invalid-status)
+    
+    (map-set participant-data
+      { participant-id: participant-id }
+      {
+        data-hash: data-hash,
+        submission-block: stacks-block-height,
+        verified: false
+      }
+    )
+    
+    (map-set participants
+      { participant-id: participant-id }
+      (merge participant-info { 
+        data-submitted: true,
+        completion-status: "data-submitted"
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (verify-participant-data (participant-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id participant-info) }) err-not-found))
+      (data-info (unwrap! (map-get? participant-data { participant-id: participant-id }) err-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get data-submitted participant-info) true) err-invalid-status)
+    
+    (map-set participant-data
+      { participant-id: participant-id }
+      (merge data-info { verified: true })
+    )
+    
+    (map-set participants
+      { participant-id: participant-id }
+      (merge participant-info { completion-status: "completed" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-reward (participant-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id participant-info) }) err-not-found))
+      (data-info (unwrap! (map-get? participant-data { participant-id: participant-id }) err-not-found))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get completion-status participant-info) "completed") err-invalid-status)
+    (asserts! (is-eq (get verified data-info) true) err-invalid-status)
+    (asserts! (is-eq (get reward-claimed participant-info) false) err-already-exists)
+    
+    (try! (as-contract (stx-transfer? (get reward-per-participant trial) tx-sender (get participant participant-info))))
+    
+    (map-set participants
+      { participant-id: participant-id }
+      (merge participant-info { reward-claimed: true })
+    )
+    
+    (map-set trials
+      { trial-id: (get trial-id participant-info) }
+      (merge trial { 
+        remaining-budget: (- (get remaining-budget trial) (get reward-per-participant trial))
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (publish-results (trial-id uint) (results-hash (buff 32)))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (>= stacks-block-height (get end-block trial)) err-trial-not-active)
+    
+    (map-set trial-results
+      { trial-id: trial-id }
+      {
+        results-hash: results-hash,
+        publication-block: stacks-block-height,
+        verified: true,
+        published-by: tx-sender
+      }
+    )
+    
+    (map-set trials
+      { trial-id: trial-id }
+      (merge trial { status: "completed" })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (close-trial (trial-id uint))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (> (get remaining-budget trial) u0) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? (get remaining-budget trial) tx-sender (get researcher trial))))
+    
+    (map-set trials
+      { trial-id: trial-id }
+      (merge trial { 
+        status: "closed",
+        remaining-budget: u0
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-trial (trial-id uint))
+  (map-get? trials { trial-id: trial-id })
+)
+
+(define-read-only (get-participant (participant-id uint))
+  (map-get? participants { participant-id: participant-id })
+)
+
+(define-read-only (get-participant-data (participant-id uint))
+  (map-get? participant-data { participant-id: participant-id })
+)
+
+(define-read-only (get-trial-results (trial-id uint))
+  (map-get? trial-results { trial-id: trial-id })
+)
+
+(define-read-only (get-trial-counter)
+  (var-get trial-counter)
+)
+
+(define-read-only (get-participant-counter)
+  (var-get participant-counter)
+)
+
+(define-read-only (is-participant-enrolled (trial-id uint) (participant principal))
+  (map-get? trial-participants { trial-id: trial-id, participant: participant })
+)
