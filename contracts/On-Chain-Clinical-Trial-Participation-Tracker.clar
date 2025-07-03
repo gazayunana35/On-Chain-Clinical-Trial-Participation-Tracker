@@ -7,7 +7,11 @@
 (define-constant err-trial-not-active (err u105))
 (define-constant err-already-enrolled (err u106))
 (define-constant err-insufficient-funds (err u107))
+(define-constant err-milestone-not-found (err u108))
+(define-constant err-milestone-already-completed (err u109))
+(define-constant err-milestone-not-completed (err u110))
 
+(define-data-var milestone-counter uint u0)
 (define-data-var trial-counter uint u0)
 (define-data-var participant-counter uint u0)
 
@@ -294,4 +298,109 @@
 
 (define-read-only (is-participant-enrolled (trial-id uint) (participant principal))
   (map-get? trial-participants { trial-id: trial-id, participant: participant })
+)
+
+
+(define-map trial-milestones
+  { trial-id: uint, milestone-id: uint }
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    reward-percentage: uint,
+    required-block: uint,
+    created-block: uint
+  }
+)
+
+(define-map participant-milestones
+  { participant-id: uint, milestone-id: uint }
+  {
+    completed: bool,
+    completion-block: uint,
+    verified: bool,
+    reward-claimed: bool
+  }
+)
+
+(define-public (create-milestone 
+  (trial-id uint)
+  (name (string-ascii 50))
+  (description (string-ascii 200))
+  (reward-percentage uint)
+  (required-block uint))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+      (milestone-id (+ (var-get milestone-counter) u1))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (<= reward-percentage u100) err-invalid-status)
+    (asserts! (> required-block stacks-block-height) err-invalid-status)
+    
+    (map-set trial-milestones
+      { trial-id: trial-id, milestone-id: milestone-id }
+      {
+        name: name,
+        description: description,
+        reward-percentage: reward-percentage,
+        required-block: required-block,
+        created-block: stacks-block-height
+      }
+    )
+    
+    (var-set milestone-counter milestone-id)
+    (ok milestone-id)
+  )
+)
+
+(define-public (complete-milestone (participant-id uint) (milestone-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (milestone (unwrap! (map-get? trial-milestones { trial-id: (get trial-id participant-info), milestone-id: milestone-id }) err-milestone-not-found))
+      (existing-progress (map-get? participant-milestones { participant-id: participant-id, milestone-id: milestone-id }))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-none existing-progress) err-milestone-already-completed)
+    (asserts! (>= stacks-block-height (get required-block milestone)) err-invalid-status)
+    
+    (map-set participant-milestones
+      { participant-id: participant-id, milestone-id: milestone-id }
+      {
+        completed: true,
+        completion-block: stacks-block-height,
+        verified: false,
+        reward-claimed: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (verify-milestone (participant-id uint) (milestone-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id participant-info) }) err-not-found))
+      (milestone-progress (unwrap! (map-get? participant-milestones { participant-id: participant-id, milestone-id: milestone-id }) err-milestone-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get completed milestone-progress) true) err-milestone-not-completed)
+    
+    (map-set participant-milestones
+      { participant-id: participant-id, milestone-id: milestone-id }
+      (merge milestone-progress { verified: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-milestone (trial-id uint) (milestone-id uint))
+  (map-get? trial-milestones { trial-id: trial-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-participant-milestone (participant-id uint) (milestone-id uint))
+  (map-get? participant-milestones { participant-id: participant-id, milestone-id: milestone-id })
 )
