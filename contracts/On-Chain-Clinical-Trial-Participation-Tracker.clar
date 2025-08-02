@@ -404,3 +404,102 @@
 (define-read-only (get-participant-milestone (participant-id uint) (milestone-id uint))
   (map-get? participant-milestones { participant-id: participant-id, milestone-id: milestone-id })
 )
+
+(define-map participant-reputation
+  { participant: principal }
+  {
+    total-trials: uint,
+    completed-trials: uint,
+    verified-submissions: uint,
+    reputation-score: uint,
+    last-updated: uint
+  }
+)
+
+(define-map reputation-rewards
+  { participant: principal, trial-id: uint }
+  {
+    base-reward: uint,
+    reputation-bonus: uint,
+    total-reward: uint
+  }
+)
+
+(define-public (update-participant-reputation (participant-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (participant-principal (get participant participant-info))
+      (current-rep (default-to 
+        { total-trials: u0, completed-trials: u0, verified-submissions: u0, reputation-score: u0, last-updated: u0 }
+        (map-get? participant-reputation { participant: participant-principal })))
+      (data-info (map-get? participant-data { participant-id: participant-id }))
+      (is-verified (match data-info some-data (get verified some-data) false))
+      (is-completed (is-eq (get completion-status participant-info) "completed"))
+      (new-completed (if is-completed (+ (get completed-trials current-rep) u1) (get completed-trials current-rep)))
+      (new-verified (if is-verified (+ (get verified-submissions current-rep) u1) (get verified-submissions current-rep)))
+      (new-total (+ (get total-trials current-rep) u1))
+      (completion-rate (if (> new-total u0) (/ (* new-completed u100) new-total) u0))
+      (verification-rate (if (> new-total u0) (/ (* new-verified u100) new-total) u0))
+      (new-score (/ (+ completion-rate verification-rate) u2))
+    )
+    (map-set participant-reputation
+      { participant: participant-principal }
+      {
+        total-trials: new-total,
+        completed-trials: new-completed,
+        verified-submissions: new-verified,
+        reputation-score: new-score,
+        last-updated: stacks-block-height
+      }
+    )
+    (ok new-score)
+  )
+)
+
+(define-public (claim-reward-with-reputation-bonus (participant-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id participant-info) }) err-not-found))
+      (participant-principal (get participant participant-info))
+      (reputation (default-to 
+        { total-trials: u0, completed-trials: u0, verified-submissions: u0, reputation-score: u0, last-updated: u0 }
+        (map-get? participant-reputation { participant: participant-principal })))
+      (base-reward (get reward-per-participant trial))
+      (reputation-score (get reputation-score reputation))
+      (bonus-multiplier (if (>= reputation-score u80) u25 (if (>= reputation-score u60) u15 (if (>= reputation-score u40) u10 u0))))
+      (reputation-bonus (/ (* base-reward bonus-multiplier) u100))
+      (total-reward (+ base-reward reputation-bonus))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get completion-status participant-info) "completed") err-invalid-status)
+    (asserts! (is-eq (get reward-claimed participant-info) false) err-already-exists)
+    
+    (try! (as-contract (stx-transfer? total-reward tx-sender participant-principal)))
+    
+    (map-set reputation-rewards
+      { participant: participant-principal, trial-id: (get trial-id participant-info) }
+      {
+        base-reward: base-reward,
+        reputation-bonus: reputation-bonus,
+        total-reward: total-reward
+      }
+    )
+    
+    (map-set participants
+      { participant-id: participant-id }
+      (merge participant-info { reward-claimed: true })
+    )
+    
+    (ok total-reward)
+  )
+)
+
+(define-read-only (get-participant-reputation (participant principal))
+  (map-get? participant-reputation { participant: participant })
+)
+
+(define-read-only (get-reputation-reward (participant principal) (trial-id uint))
+  (map-get? reputation-rewards { participant: participant, trial-id: trial-id })
+)
