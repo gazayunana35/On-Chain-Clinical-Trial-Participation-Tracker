@@ -11,6 +11,11 @@
 (define-constant err-milestone-already-completed (err u109))
 (define-constant err-milestone-not-completed (err u110))
 
+(define-constant err-notification-not-found (err u111))
+(define-constant err-notification-already-read (err u112))
+
+(define-data-var notification-counter uint u0)
+
 (define-data-var milestone-counter uint u0)
 (define-data-var trial-counter uint u0)
 (define-data-var participant-counter uint u0)
@@ -502,4 +507,94 @@
 
 (define-read-only (get-reputation-reward (participant principal) (trial-id uint))
   (map-get? reputation-rewards { participant: participant, trial-id: trial-id })
+)
+
+
+(define-map trial-notifications
+  { notification-id: uint }
+  {
+    trial-id: uint,
+    sender: principal,
+    message: (string-ascii 300),
+    notification-type: (string-ascii 20),
+    target-audience: (string-ascii 20),
+    created-block: uint,
+    expires-block: uint,
+    priority: uint
+  }
+)
+
+(define-map participant-notification-status
+  { participant: principal, notification-id: uint }
+  {
+    read: bool,
+    read-block: uint
+  }
+)
+
+(define-public (create-notification
+  (trial-id uint)
+  (message (string-ascii 300))
+  (notification-type (string-ascii 20))
+  (target-audience (string-ascii 20))
+  (duration-blocks uint)
+  (priority uint))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+      (notification-id (+ (var-get notification-counter) u1))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (<= priority u5) err-invalid-status)
+    
+    (map-set trial-notifications
+      { notification-id: notification-id }
+      {
+        trial-id: trial-id,
+        sender: tx-sender,
+        message: message,
+        notification-type: notification-type,
+        target-audience: target-audience,
+        created-block: stacks-block-height,
+        expires-block: (+ stacks-block-height duration-blocks),
+        priority: priority
+      }
+    )
+    
+    (var-set notification-counter notification-id)
+    (ok notification-id)
+  )
+)
+
+(define-public (mark-notification-read (notification-id uint))
+  (let
+    (
+      (notification (unwrap! (map-get? trial-notifications { notification-id: notification-id }) err-notification-not-found))
+      (existing-status (map-get? participant-notification-status { participant: tx-sender, notification-id: notification-id }))
+    )
+    (asserts! (< stacks-block-height (get expires-block notification)) err-notification-not-found)
+    (asserts! (is-none existing-status) err-notification-already-read)
+    
+    (map-set participant-notification-status
+      { participant: tx-sender, notification-id: notification-id }
+      {
+        read: true,
+        read-block: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-notification (notification-id uint))
+  (map-get? trial-notifications { notification-id: notification-id })
+)
+
+(define-read-only (get-notification-status (participant principal) (notification-id uint))
+  (map-get? participant-notification-status { participant: participant, notification-id: notification-id })
+)
+
+(define-read-only (get-notification-counter)
+  (var-get notification-counter)
 )
