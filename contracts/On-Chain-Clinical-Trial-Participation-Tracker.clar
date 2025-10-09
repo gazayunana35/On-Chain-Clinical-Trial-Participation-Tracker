@@ -14,6 +14,12 @@
 (define-constant err-notification-not-found (err u111))
 (define-constant err-notification-already-read (err u112))
 
+(define-constant err-adverse-event-not-found (err u113))
+(define-constant err-invalid-severity (err u114))
+(define-constant err-already-acknowledged (err u115))
+
+(define-data-var adverse-event-counter uint u0)
+
 (define-data-var notification-counter uint u0)
 
 (define-data-var milestone-counter uint u0)
@@ -597,4 +603,158 @@
 
 (define-read-only (get-notification-counter)
   (var-get notification-counter)
+)
+
+
+(define-map adverse-events
+  { event-id: uint }
+  {
+    participant-id: uint,
+    trial-id: uint,
+    reporter: principal,
+    severity: uint,
+    description: (string-ascii 500),
+    reported-block: uint,
+    days-since-enrollment: uint,
+    acknowledged: bool,
+    acknowledged-by: (optional principal),
+    acknowledged-block: uint,
+    escalated: bool,
+    resolution-notes: (string-ascii 300)
+  }
+)
+
+(define-map trial-safety-stats
+  { trial-id: uint }
+  {
+    total-events: uint,
+    mild-events: uint,
+    moderate-events: uint,
+    severe-events: uint,
+    critical-events: uint,
+    acknowledged-events: uint,
+    escalated-events: uint
+  }
+)
+
+(define-public (report-adverse-event
+  (participant-id uint)
+  (severity uint)
+  (description (string-ascii 500)))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (event-id (+ (var-get adverse-event-counter) u1))
+      (trial-id (get trial-id participant-info))
+      (days-elapsed (- stacks-block-height (get enrollment-block participant-info)))
+      (current-stats (default-to
+        { total-events: u0, mild-events: u0, moderate-events: u0, severe-events: u0, critical-events: u0, acknowledged-events: u0, escalated-events: u0 }
+        (map-get? trial-safety-stats { trial-id: trial-id })))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (and (>= severity u1) (<= severity u4)) err-invalid-severity)
+    
+    (map-set adverse-events
+      { event-id: event-id }
+      {
+        participant-id: participant-id,
+        trial-id: trial-id,
+        reporter: tx-sender,
+        severity: severity,
+        description: description,
+        reported-block: stacks-block-height,
+        days-since-enrollment: days-elapsed,
+        acknowledged: false,
+        acknowledged-by: none,
+        acknowledged-block: u0,
+        escalated: false,
+        resolution-notes: ""
+      }
+    )
+    
+    (map-set trial-safety-stats
+      { trial-id: trial-id }
+      {
+        total-events: (+ (get total-events current-stats) u1),
+        mild-events: (if (is-eq severity u1) (+ (get mild-events current-stats) u1) (get mild-events current-stats)),
+        moderate-events: (if (is-eq severity u2) (+ (get moderate-events current-stats) u1) (get moderate-events current-stats)),
+        severe-events: (if (is-eq severity u3) (+ (get severe-events current-stats) u1) (get severe-events current-stats)),
+        critical-events: (if (is-eq severity u4) (+ (get critical-events current-stats) u1) (get critical-events current-stats)),
+        acknowledged-events: (get acknowledged-events current-stats),
+        escalated-events: (get escalated-events current-stats)
+      }
+    )
+    
+    (var-set adverse-event-counter event-id)
+    (ok event-id)
+  )
+)
+
+(define-public (acknowledge-adverse-event (event-id uint) (resolution-notes (string-ascii 300)))
+  (let
+    (
+      (event (unwrap! (map-get? adverse-events { event-id: event-id }) err-adverse-event-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id event) }) err-not-found))
+      (current-stats (unwrap! (map-get? trial-safety-stats { trial-id: (get trial-id event) }) err-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get acknowledged event) false) err-already-acknowledged)
+    
+    (map-set adverse-events
+      { event-id: event-id }
+      (merge event {
+        acknowledged: true,
+        acknowledged-by: (some tx-sender),
+        acknowledged-block: stacks-block-height,
+        resolution-notes: resolution-notes
+      })
+    )
+    
+    (map-set trial-safety-stats
+      { trial-id: (get trial-id event) }
+      (merge current-stats {
+        acknowledged-events: (+ (get acknowledged-events current-stats) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (escalate-adverse-event (event-id uint))
+  (let
+    (
+      (event (unwrap! (map-get? adverse-events { event-id: event-id }) err-adverse-event-not-found))
+      (trial (unwrap! (map-get? trials { trial-id: (get trial-id event) }) err-not-found))
+      (current-stats (unwrap! (map-get? trial-safety-stats { trial-id: (get trial-id event) }) err-not-found))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (asserts! (>= (get severity event) u3) err-invalid-severity)
+    
+    (map-set adverse-events
+      { event-id: event-id }
+      (merge event { escalated: true })
+    )
+    
+    (map-set trial-safety-stats
+      { trial-id: (get trial-id event) }
+      (merge current-stats {
+        escalated-events: (+ (get escalated-events current-stats) u1)
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-adverse-event (event-id uint))
+  (map-get? adverse-events { event-id: event-id })
+)
+
+(define-read-only (get-trial-safety-stats (trial-id uint))
+  (map-get? trial-safety-stats { trial-id: trial-id })
+)
+
+(define-read-only (get-adverse-event-counter)
+  (var-get adverse-event-counter)
 )
