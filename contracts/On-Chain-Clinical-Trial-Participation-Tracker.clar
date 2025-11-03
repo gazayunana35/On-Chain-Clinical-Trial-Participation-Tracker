@@ -18,6 +18,13 @@
 (define-constant err-invalid-severity (err u114))
 (define-constant err-already-acknowledged (err u115))
 
+(define-constant err-consent-not-found (err u116))
+(define-constant err-consent-already-provided (err u117))
+(define-constant err-consent-not-given (err u118))
+(define-constant err-invalid-consent-type (err u119))
+
+(define-data-var consent-template-counter uint u0)
+
 (define-data-var adverse-event-counter uint u0)
 
 (define-data-var notification-counter uint u0)
@@ -757,4 +764,106 @@
 
 (define-read-only (get-adverse-event-counter)
   (var-get adverse-event-counter)
+)
+
+
+(define-map consent-templates
+  { trial-id: uint, template-id: uint }
+  {
+    consent-type: (string-ascii 50),
+    description: (string-ascii 300),
+    required: bool,
+    created-block: uint
+  }
+)
+
+(define-map participant-consents
+  { participant-id: uint, template-id: uint }
+  {
+    consent-given: bool,
+    consent-block: uint,
+    revoked: bool,
+    revoked-block: uint
+  }
+)
+
+(define-public (create-consent-template
+  (trial-id uint)
+  (consent-type (string-ascii 50))
+  (description (string-ascii 300))
+  (required bool))
+  (let
+    (
+      (trial (unwrap! (map-get? trials { trial-id: trial-id }) err-not-found))
+      (template-id (+ (var-get consent-template-counter) u1))
+    )
+    (asserts! (is-eq (get researcher trial) tx-sender) err-unauthorized)
+    (map-set consent-templates
+      { trial-id: trial-id, template-id: template-id }
+      {
+        consent-type: consent-type,
+        description: description,
+        required: required,
+        created-block: stacks-block-height
+      }
+    )
+    (var-set consent-template-counter template-id)
+    (ok template-id)
+  )
+)
+
+(define-public (provide-consent (participant-id uint) (template-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (existing-consent (map-get? participant-consents { participant-id: participant-id, template-id: template-id }))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-none existing-consent) err-consent-already-provided)
+    (map-set participant-consents
+      { participant-id: participant-id, template-id: template-id }
+      {
+        consent-given: true,
+        consent-block: stacks-block-height,
+        revoked: false,
+        revoked-block: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-consent (participant-id uint) (template-id uint))
+  (let
+    (
+      (participant-info (unwrap! (map-get? participants { participant-id: participant-id }) err-not-found))
+      (consent (unwrap! (map-get? participant-consents { participant-id: participant-id, template-id: template-id }) err-consent-not-found))
+    )
+    (asserts! (is-eq (get participant participant-info) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get consent-given consent) true) err-consent-not-given)
+    (asserts! (is-eq (get revoked consent) false) err-already-acknowledged)
+    (map-set participant-consents
+      { participant-id: participant-id, template-id: template-id }
+      (merge consent {
+        revoked: true,
+        revoked-block: stacks-block-height
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-consent-template (trial-id uint) (template-id uint))
+  (map-get? consent-templates { trial-id: trial-id, template-id: template-id })
+)
+
+(define-read-only (get-participant-consent (participant-id uint) (template-id uint))
+  (map-get? participant-consents { participant-id: participant-id, template-id: template-id })
+)
+
+(define-read-only (verify-consent (participant-id uint) (template-id uint))
+  (match (map-get? participant-consents { participant-id: participant-id, template-id: template-id })
+    consent-data (and (get consent-given consent-data) (not (get revoked consent-data)))
+    false
+  )
 )
